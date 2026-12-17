@@ -1,3 +1,10 @@
-# More info: https://docs.docker.com/engine/reference/builder/#dockerignore-file
-# Ignore build and test binaries.
+.git/
+.github/
 bin/
+dist/
+config/
+test/
+coverage.out
+coverage.txt
+coverage.html
+*.md

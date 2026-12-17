@@ -1,3 +1,5 @@
+version: 2
+
 project_name: mlflow-operator
 
 release:
@@ -5,12 +7,28 @@ release:
     name: mlflow-operator
     owner: Trendyol
 
-before:
-  hooks:
-    - go mod tidy
-
 builds:
-  - skip: true
+  - id: manager
+    main: ./cmd/main.go
+    binary: manager
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+
+archives:
+  - formats:
+      - tar.gz
+
+checksum:
+  name_template: checksums.txt
 
 changelog:
   sort: asc

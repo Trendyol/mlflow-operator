@@ -1,0 +1,13 @@
+# Minimal quickstart MLflowServer using local SQLite and artifact storage.
+apiVersion: mlflow.trendyol.com/v1alpha1
+kind: MLflowServer
+metadata:
+  name: mlflow-quickstart
+spec:
+  replicas: 1
+  image: ghcr.io/mlflow/mlflow:v3.18.2
+  backendStore:
+    type: sqlite
+  artifactStore:
+    type: local
+    serveArtifacts: true

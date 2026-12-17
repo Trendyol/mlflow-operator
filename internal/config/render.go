@@ -75,7 +75,6 @@ type RenderedConfig struct {
 	HasGCPCredentials bool
 	HasAzureCreds     bool
 	HasTLSCA          bool
-	SecretFingerHash  string
 }
 
 // SecretFileMode returns 0440 when PodSecurityContext.FSGroup is set, or 0444 for non-root distroless pods.
@@ -190,7 +189,7 @@ func Render(ctx context.Context, c client.Reader, scheme *runtime.Scheme, server
 				}
 				return nil, fmt.Errorf("get referenced Secret %s/%s: %w", server.Namespace, secretName, err)
 			}
-			secretsCache[secretName] = sec
+			secretsCache[sec.Name] = sec
 		}
 		val, exists := sec.Data[key]
 		if !exists {
@@ -218,11 +217,9 @@ func Render(ctx context.Context, c client.Reader, scheme *runtime.Scheme, server
 		return nil, err
 	}
 
-	secretMetadataDigest, err := validateAndFingerprintSecretRefs(ctx, c, server, secretsCache)
-	if err != nil {
+	if err := validateReferencedSecrets(ctx, c, server, secretsCache); err != nil {
 		return nil, err
 	}
-	rendered.SecretFingerHash = secretMetadataDigest
 
 	configJSON, err := renderConfigJSON(server, artifactRoot)
 	if err != nil {
@@ -230,7 +227,7 @@ func Render(ctx context.Context, c client.Reader, scheme *runtime.Scheme, server
 	}
 	secretData[ConfigJSONKey] = configJSON
 
-	configHash := computeConfigMetadataHash(server, configJSON, secretsCache, secretMetadataDigest)
+	configHash := computeConfigMetadataHash(server, configJSON, secretsCache)
 	rendered.ConfigHash = configHash
 
 	immutable := true
@@ -529,15 +526,15 @@ func resolveTLSBundle(
 	return nil
 }
 
-// validateAndFingerprintSecretRefs validates all directly mounted/injected Secret references exist
-// and hashes only their Kubernetes metadata (Name, UID, ResourceVersion) — never raw secret payloads —
-// so rotating any referenced Secret triggers a rollout without exposing secret material in hashes or labels.
-func validateAndFingerprintSecretRefs(
+// validateReferencedSecrets validates all directly mounted/injected Secret references exist
+// and populates cache with the fetched Secret objects so computeConfigMetadataHash can hash
+// their non-sensitive Kubernetes metadata (Name, UID, ResourceVersion, key names).
+func validateReferencedSecrets(
 	ctx context.Context,
 	c client.Reader,
 	server *mlflowv1alpha1.MLflowServer,
 	cache map[string]*corev1.Secret,
-) (string, error) {
+) error {
 	getSecret := func(name string) (*corev1.Secret, error) {
 		if sec, ok := cache[name]; ok {
 			return sec, nil
@@ -549,23 +546,17 @@ func validateAndFingerprintSecretRefs(
 			}
 			return nil, fmt.Errorf("get referenced Secret %s/%s: %w", server.Namespace, name, err)
 		}
-		cache[name] = sec
+		cache[sec.Name] = sec
 		return sec, nil
 	}
 
-	h := sha256.New()
-	if err := hashSecretEnvsAndMounts(h, server, getSecret); err != nil {
-		return "", err
+	if err := validateSecretEnvsAndMounts(server, getSecret); err != nil {
+		return err
 	}
-	if err := hashContainerAndVolumeSecrets(h, server, getSecret); err != nil {
-		return "", err
-	}
-
-	return hex.EncodeToString(h.Sum(nil))[:16], nil
+	return validateContainerAndVolumeSecrets(server, getSecret)
 }
 
-func hashSecretEnvsAndMounts(
-	h interface{ Write([]byte) (int, error) },
+func validateSecretEnvsAndMounts(
 	server *mlflowv1alpha1.MLflowServer,
 	getSecret func(string) (*corev1.Secret, error),
 ) error {
@@ -577,82 +568,71 @@ func hashSecretEnvsAndMounts(
 		if _, ok := sec.Data[se.SecretKeyRef.Key]; !ok {
 			return &SecretNotFoundError{SecretName: se.SecretKeyRef.Name, Key: se.SecretKeyRef.Key}
 		}
-		writeSecretMetadataEntry(h, "secretEnv:"+se.Name+":"+se.SecretKeyRef.Key, sec)
 	}
 
 	for _, sm := range server.Spec.SecretMounts {
-		sec, err := getSecret(sm.SecretName)
-		if err != nil {
+		if _, err := getSecret(sm.SecretName); err != nil {
 			return err
 		}
-		writeSecretMetadataEntry(h, "secretMount:"+sm.Name, sec)
 	}
 
-	return hashEnvSecretRefs(h, "extraEnv", server.Spec.ExtraEnv, getSecret)
+	return validateEnvSecretRefs(server.Spec.ExtraEnv, getSecret)
 }
 
-func hashContainerAndVolumeSecrets(
-	h interface{ Write([]byte) (int, error) },
+func validateContainerAndVolumeSecrets(
 	server *mlflowv1alpha1.MLflowServer,
 	getSecret func(string) (*corev1.Secret, error),
 ) error {
 	for _, ctr := range server.Spec.InitContainers {
-		if err := hashEnvSecretRefs(h, "init:"+ctr.Name, ctr.Env, getSecret); err != nil {
+		if err := validateEnvSecretRefs(ctr.Env, getSecret); err != nil {
 			return err
 		}
 	}
 	for _, ctr := range server.Spec.ExtraContainers {
-		if err := hashEnvSecretRefs(h, "extra:"+ctr.Name, ctr.Env, getSecret); err != nil {
+		if err := validateEnvSecretRefs(ctr.Env, getSecret); err != nil {
 			return err
 		}
 	}
 	for _, vol := range server.Spec.ExtraVolumes {
-		if err := hashExtraVolumeSecrets(h, vol, getSecret); err != nil {
+		if err := validateExtraVolumeSecrets(vol, getSecret); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func hashExtraVolumeSecrets(
-	h interface{ Write([]byte) (int, error) },
+func validateExtraVolumeSecrets(
 	vol mlflowv1alpha1.ExtraVolume,
 	getSecret func(string) (*corev1.Secret, error),
 ) error {
 	if vol.Secret != nil {
-		sec, err := getSecret(vol.Secret.SecretName)
-		if err != nil {
+		if _, err := getSecret(vol.Secret.SecretName); err != nil {
 			var notFound *SecretNotFoundError
 			if vol.Secret.Optional != nil && *vol.Secret.Optional && errors.As(err, &notFound) {
 				return nil
 			}
 			return err
 		}
-		writeSecretMetadataEntry(h, "extraVolume:"+vol.Name, sec)
 	}
 	if vol.Projected == nil {
 		return nil
 	}
-	for idx, src := range vol.Projected.Sources {
+	for _, src := range vol.Projected.Sources {
 		if src.Secret == nil {
 			continue
 		}
-		sec, err := getSecret(src.Secret.Name)
-		if err != nil {
+		if _, err := getSecret(src.Secret.Name); err != nil {
 			var notFound *SecretNotFoundError
 			if src.Secret.Optional != nil && *src.Secret.Optional && errors.As(err, &notFound) {
 				continue
 			}
 			return err
 		}
-		writeSecretMetadataEntry(h, fmt.Sprintf("projectedVolume:%s:%d", vol.Name, idx), sec)
 	}
 	return nil
 }
 
-func hashEnvSecretRefs(
-	h interface{ Write([]byte) (int, error) },
-	scope string,
+func validateEnvSecretRefs(
 	vars []mlflowv1alpha1.EnvVar,
 	getSecret func(string) (*corev1.Secret, error),
 ) error {
@@ -668,19 +648,18 @@ func hashEnvSecretRefs(
 		if _, ok := sec.Data[ref.Key]; !ok {
 			return &SecretNotFoundError{SecretName: ref.Name, Key: ref.Key}
 		}
-		writeSecretMetadataEntry(h, scope+":"+ev.Name+":"+ref.Key, sec)
 	}
 	return nil
 }
 
-func writeSecretMetadataEntry(h interface{ Write([]byte) (int, error) }, scope string, sec *corev1.Secret) {
+func writeSecretMetadataEntry(h interface{ Write([]byte) (int, error) }, sec *corev1.Secret) {
 	keys := make([]string, 0, len(sec.Data))
 	for k := range sec.Data {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	metaVal := fmt.Sprintf("%s|%s|%s|%s", sec.Name, sec.UID, sec.ResourceVersion, strings.Join(keys, ","))
-	writeHashEntry(h, scope, []byte(metaVal))
+	writeHashEntry(h, "secret:"+sec.Name, []byte(metaVal))
 }
 
 func writeHashEntry(h interface{ Write([]byte) (int, error) }, key string, val []byte) {
@@ -748,7 +727,6 @@ func computeConfigMetadataHash(
 	server *mlflowv1alpha1.MLflowServer,
 	configJSON []byte,
 	secretsCache map[string]*corev1.Secret,
-	extraFingerprint string,
 ) string {
 	h := sha256.New()
 	writeHashEntry(h, ConfigJSONKey, configJSON)
@@ -765,15 +743,16 @@ func computeConfigMetadataHash(
 		writeHashEntry(h, "__storeSpec__", storeSpecBytes)
 	}
 
-	secretNames := make([]string, 0, len(secretsCache))
-	for name := range secretsCache {
-		secretNames = append(secretNames, name)
+	secrets := make([]*corev1.Secret, 0, len(secretsCache))
+	for _, sec := range secretsCache {
+		secrets = append(secrets, sec)
 	}
-	sort.Strings(secretNames)
-	for _, name := range secretNames {
-		writeSecretMetadataEntry(h, "secret:"+name, secretsCache[name])
+	sort.Slice(secrets, func(i, j int) bool {
+		return secrets[i].Name < secrets[j].Name
+	})
+	for _, sec := range secrets {
+		writeSecretMetadataEntry(h, sec)
 	}
 
-	writeHashEntry(h, "__extra__", []byte(extraFingerprint))
 	return hex.EncodeToString(h.Sum(nil))[:10]
 }

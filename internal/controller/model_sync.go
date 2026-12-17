@@ -2,8 +2,6 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -464,7 +462,10 @@ func (m *ModelSyncManager) defaultClientFactory(ctx context.Context, server *mlf
 		BaseURL: endpoint + "/api/2.0/mlflow",
 	}
 
-	var caPEM []byte
+	var (
+		caPEM      []byte
+		caCacheKey string
+	)
 	if server.Spec.Auth != nil {
 		if server.Spec.Auth.TrackingAuthSecretRef != nil {
 			auth, err := loadTrackingAuth(ctx, m.Client, server.Namespace, server.Spec.Auth.TrackingAuthSecretRef)
@@ -476,14 +477,14 @@ func (m *ModelSyncManager) defaultClientFactory(ctx context.Context, server *mlf
 		if server.Spec.Auth.TLS != nil && server.Spec.Auth.TLS.CASecretRef != nil {
 			ref := server.Spec.Auth.TLS.CASecretRef
 			var err error
-			caPEM, err = loadSecretKey(ctx, m.Client, server.Namespace, ref.Name, ref.Key)
+			caPEM, caCacheKey, err = loadSecretKey(ctx, m.Client, server.Namespace, ref.Name, ref.Key)
 			if err != nil {
 				return nil, err
 			}
 		}
 	}
 
-	transport, err := m.getOrCreateTransport(caPEM)
+	transport, err := m.getOrCreateTransport(caCacheKey, caPEM)
 	if err != nil {
 		return nil, err
 	}
@@ -491,11 +492,10 @@ func (m *ModelSyncManager) defaultClientFactory(ctx context.Context, server *mlf
 	return mlflow.NewClient(opts)
 }
 
-func (m *ModelSyncManager) getOrCreateTransport(caPEM []byte) (*http.Transport, error) {
+func (m *ModelSyncManager) getOrCreateTransport(cacheKey string, caPEM []byte) (*http.Transport, error) {
 	key := "default"
 	if len(caPEM) > 0 {
-		sum := sha256.Sum256(caPEM)
-		key = hex.EncodeToString(sum[:8])
+		key = cacheKey
 	}
 
 	m.mu.Lock()
@@ -567,16 +567,17 @@ func loadTrackingAuth(
 	}, nil
 }
 
-func loadSecretKey(ctx context.Context, c client.Reader, namespace, secretName, key string) ([]byte, error) {
+func loadSecretKey(ctx context.Context, c client.Reader, namespace, secretName, key string) ([]byte, string, error) {
 	var sec corev1.Secret
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: secretName}, &sec); err != nil {
-		return nil, fmt.Errorf("fetch Secret %s/%s: %w", namespace, secretName, err)
+		return nil, "", fmt.Errorf("fetch Secret %s/%s: %w", namespace, secretName, err)
 	}
 	val, ok := sec.Data[key]
 	if !ok {
-		return nil, mlflow.NewNonRetryableError("SecretKeyNotFound", fmt.Errorf("secret %q missing key %q", secretName, key))
+		return nil, "", mlflow.NewNonRetryableError("SecretKeyNotFound", fmt.Errorf("secret %q missing key %q", secretName, key))
 	}
-	return val, nil
+	cacheKey := fmt.Sprintf("%s/%s:%s:%s:%s", namespace, secretName, key, sec.UID, sec.ResourceVersion)
+	return val, cacheKey, nil
 }
 
 // PruneModelWorkloads deletes owned model Deployments and Services not present in desiredDeployments/desiredServices.

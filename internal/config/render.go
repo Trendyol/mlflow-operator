@@ -218,11 +218,11 @@ func Render(ctx context.Context, c client.Reader, scheme *runtime.Scheme, server
 		return nil, err
 	}
 
-	extraSecretDigest, err := computeMountedSecretsFingerprint(ctx, c, server, secretsCache)
+	secretMetadataDigest, err := validateAndFingerprintSecretRefs(ctx, c, server, secretsCache)
 	if err != nil {
 		return nil, err
 	}
-	rendered.SecretFingerHash = extraSecretDigest
+	rendered.SecretFingerHash = secretMetadataDigest
 
 	configJSON, err := renderConfigJSON(server, artifactRoot)
 	if err != nil {
@@ -230,7 +230,7 @@ func Render(ctx context.Context, c client.Reader, scheme *runtime.Scheme, server
 	}
 	secretData[ConfigJSONKey] = configJSON
 
-	configHash := computeSecretDataHash(secretData, extraSecretDigest)
+	configHash := computeConfigMetadataHash(server, configJSON, secretsCache, secretMetadataDigest)
 	rendered.ConfigHash = configHash
 
 	immutable := true
@@ -529,10 +529,10 @@ func resolveTLSBundle(
 	return nil
 }
 
-// computeMountedSecretsFingerprint hashes all directly mounted/injected Secret payloads
-// (secretEnv, secretMounts, extraEnv secretKeyRefs, extraVolumes secret sources) so rotating any
-// referenced Secret automatically updates the config hash and triggers a rolling update.
-func computeMountedSecretsFingerprint(
+// validateAndFingerprintSecretRefs validates all directly mounted/injected Secret references exist
+// and hashes only their Kubernetes metadata (Name, UID, ResourceVersion) — never raw secret payloads —
+// so rotating any referenced Secret triggers a rollout without exposing secret material in hashes or labels.
+func validateAndFingerprintSecretRefs(
 	ctx context.Context,
 	c client.Reader,
 	server *mlflowv1alpha1.MLflowServer,
@@ -574,11 +574,10 @@ func hashSecretEnvsAndMounts(
 		if err != nil {
 			return err
 		}
-		val, ok := sec.Data[se.SecretKeyRef.Key]
-		if !ok {
+		if _, ok := sec.Data[se.SecretKeyRef.Key]; !ok {
 			return &SecretNotFoundError{SecretName: se.SecretKeyRef.Name, Key: se.SecretKeyRef.Key}
 		}
-		writeHashEntry(h, "secretEnv:"+se.Name+":"+se.SecretKeyRef.Name+":"+se.SecretKeyRef.Key, val)
+		writeSecretMetadataEntry(h, "secretEnv:"+se.Name+":"+se.SecretKeyRef.Key, sec)
 	}
 
 	for _, sm := range server.Spec.SecretMounts {
@@ -586,7 +585,7 @@ func hashSecretEnvsAndMounts(
 		if err != nil {
 			return err
 		}
-		hashWholeSecret(h, "secretMount:"+sm.Name+":"+sm.SecretName, sec)
+		writeSecretMetadataEntry(h, "secretMount:"+sm.Name, sec)
 	}
 
 	return hashEnvSecretRefs(h, "extraEnv", server.Spec.ExtraEnv, getSecret)
@@ -629,7 +628,7 @@ func hashExtraVolumeSecrets(
 			}
 			return err
 		}
-		hashWholeSecret(h, "extraVolume:"+vol.Name+":"+vol.Secret.SecretName, sec)
+		writeSecretMetadataEntry(h, "extraVolume:"+vol.Name, sec)
 	}
 	if vol.Projected == nil {
 		return nil
@@ -646,7 +645,7 @@ func hashExtraVolumeSecrets(
 			}
 			return err
 		}
-		hashWholeSecret(h, fmt.Sprintf("projectedVolume:%s:%d:%s", vol.Name, idx, src.Secret.Name), sec)
+		writeSecretMetadataEntry(h, fmt.Sprintf("projectedVolume:%s:%d", vol.Name, idx), sec)
 	}
 	return nil
 }
@@ -666,24 +665,22 @@ func hashEnvSecretRefs(
 		if err != nil {
 			return err
 		}
-		val, ok := sec.Data[ref.Key]
-		if !ok {
+		if _, ok := sec.Data[ref.Key]; !ok {
 			return &SecretNotFoundError{SecretName: ref.Name, Key: ref.Key}
 		}
-		writeHashEntry(h, scope+":"+ev.Name+":"+ref.Name+":"+ref.Key, val)
+		writeSecretMetadataEntry(h, scope+":"+ev.Name+":"+ref.Key, sec)
 	}
 	return nil
 }
 
-func hashWholeSecret(h interface{ Write([]byte) (int, error) }, prefix string, sec *corev1.Secret) {
+func writeSecretMetadataEntry(h interface{ Write([]byte) (int, error) }, scope string, sec *corev1.Secret) {
 	keys := make([]string, 0, len(sec.Data))
 	for k := range sec.Data {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	for _, k := range keys {
-		writeHashEntry(h, prefix+":"+k, sec.Data[k])
-	}
+	metaVal := fmt.Sprintf("%s|%s|%s|%s", sec.Name, sec.UID, sec.ResourceVersion, strings.Join(keys, ","))
+	writeHashEntry(h, scope, []byte(metaVal))
 }
 
 func writeHashEntry(h interface{ Write([]byte) (int, error) }, key string, val []byte) {
@@ -745,16 +742,38 @@ func renderConfigJSON(server *mlflowv1alpha1.MLflowServer, artifactRoot string) 
 	return json.Marshal(payload)
 }
 
-func computeSecretDataHash(data map[string][]byte, extraFingerprint string) string {
+// computeConfigMetadataHash deterministically hashes non-sensitive config fields and referenced
+// Secret metadata (Name, UID, ResourceVersion, key names) without hashing raw secret payloads.
+func computeConfigMetadataHash(
+	server *mlflowv1alpha1.MLflowServer,
+	configJSON []byte,
+	secretsCache map[string]*corev1.Secret,
+	extraFingerprint string,
+) string {
 	h := sha256.New()
-	keys := make([]string, 0, len(data))
-	for k := range data {
-		keys = append(keys, k)
+	writeHashEntry(h, ConfigJSONKey, configJSON)
+
+	if storeSpecBytes, err := json.Marshal(struct {
+		BackendStore  mlflowv1alpha1.BackendStoreSpec  `json:"backendStore"`
+		ArtifactStore mlflowv1alpha1.ArtifactStoreSpec `json:"artifactStore"`
+		Auth          *mlflowv1alpha1.ServerAuthSpec   `json:"auth,omitempty"`
+	}{
+		BackendStore:  server.Spec.BackendStore,
+		ArtifactStore: server.Spec.ArtifactStore,
+		Auth:          server.Spec.Auth,
+	}); err == nil {
+		writeHashEntry(h, "__storeSpec__", storeSpecBytes)
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		writeHashEntry(h, k, data[k])
+
+	secretNames := make([]string, 0, len(secretsCache))
+	for name := range secretsCache {
+		secretNames = append(secretNames, name)
 	}
+	sort.Strings(secretNames)
+	for _, name := range secretNames {
+		writeSecretMetadataEntry(h, "secret:"+name, secretsCache[name])
+	}
+
 	writeHashEntry(h, "__extra__", []byte(extraFingerprint))
 	return hex.EncodeToString(h.Sum(nil))[:10]
 }

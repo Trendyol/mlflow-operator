@@ -2,27 +2,140 @@ name: Integration
 
 on:
   push:
-    branches: [ master ]
+    branches: [master]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
   pull_request:
-    branches: [ master ]
+    branches: [master]
+    types: [opened, reopened, synchronize]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - '.github/ISSUE_TEMPLATE/**'
+      - '.github/dependabot.yml'
+      - 'LICENSE'
   workflow_dispatch:
+    inputs:
+      postgres_version:
+        description: 'PostgreSQL image tag to test'
+        type: choice
+        default: 'all'
+        options:
+          - 'all'
+          - '18-alpine'
+          - '19-alpine'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || format('{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  integration:
+  plan:
+    name: Resolve Matrix
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      versions: ${{ steps.matrix.outputs.versions }}
+    steps:
+      - name: Select PostgreSQL versions
+        id: matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.postgres_version }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_VERSION" ] && [ "$INPUT_VERSION" != "all" ]; then
+            versions="$(jq -nc --arg v "$INPUT_VERSION" '[$v]')"
+          else
+            versions='["18-alpine","19-alpine"]'
+          fi
+          echo "versions=${versions}" >> "$GITHUB_OUTPUT"
+          echo "Selected PostgreSQL versions (${EVENT_NAME}): ${versions}"
+
+  kubernetes-e2e:
+    name: Kubernetes E2E (PostgreSQL ${{ matrix.version }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(needs.plan.outputs.versions) }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: '1.22'
+          go-version-file: go.mod
+          cache-dependency-path: |
+            go.sum
+            test/e2e/mlflow-app/go.sum
 
-      - name: Suite Test
-        run: go test -v test/suite_test.go
+      - name: Verify dependencies
+        run: |
+          go mod download
+          go mod verify
+          (cd test/e2e/mlflow-app && go mod download && go mod verify)
+
+      - name: Install kind
         env:
-          INPUT_PUBLISH: false
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KIND_VERSION: v0.33.0
+          KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-amd64" -o "$HOME/.local/bin/kind"
+          echo "${KIND_SHA256}  $HOME/.local/bin/kind" | sha256sum -c -
+          chmod +x "$HOME/.local/bin/kind"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Create kind cluster
+        run: kind create cluster --name mlflow-operator-e2e --kubeconfig /tmp/kind-kubeconfig --wait 120s
+
+      - name: Build and load operator and E2E MLflow app images
+        run: |
+          docker build -t mlflow-operator:e2e .
+          docker build -t mlflow-e2e-app:e2e test/e2e/mlflow-app
+          kind load docker-image mlflow-operator:e2e --name mlflow-operator-e2e
+          kind load docker-image mlflow-e2e-app:e2e --name mlflow-operator-e2e
+
+      - name: Deploy operator into kind cluster
+        run: |
+          make build-installer IMG=mlflow-operator:e2e
+          kubectl --kubeconfig /tmp/kind-kubeconfig apply --server-side -f dist/install.yaml
+          kubectl --kubeconfig /tmp/kind-kubeconfig -n mlflow-operator-system \
+            rollout status deployment/mlflow-operator-controller-manager --timeout=2m
+
+      - name: Run Kubernetes E2E integration tests
+        env:
+          KUBECONFIG: /tmp/kind-kubeconfig
+          E2E_REQUIRE_CLUSTER: 'true'
+          E2E_SKIP_DEPLOY: 'true'
+          OPERATOR_IMAGE: mlflow-operator:e2e
+          MLFLOW_TEST_APP_IMAGE: mlflow-e2e-app:e2e
+          POSTGRES_IMAGE: postgres:${{ matrix.version }}
+        run: go test -v -race -tags=e2e -count=1 -timeout=15m ./test/e2e/...
+
+      - name: Dump cluster diagnostics on failure
+        if: failure()
+        run: |
+          kubectl --kubeconfig /tmp/kind-kubeconfig -n mlflow-operator-system get pods -o wide || true
+          kubectl --kubeconfig /tmp/kind-kubeconfig -n mlflow-operator-system logs deployment/mlflow-operator-controller-manager --tail=200 || true
+          kubectl --kubeconfig /tmp/kind-kubeconfig get mlflowservers -A -o wide || true
+          kubectl --kubeconfig /tmp/kind-kubeconfig get pods,svc,pdb,deployments,secrets -A -o wide || true
+
+      - name: Cleanup kind cluster
+        if: always()
+        run: |
+          kind delete cluster --name mlflow-operator-e2e || true
+          rm -f /tmp/kind-kubeconfig

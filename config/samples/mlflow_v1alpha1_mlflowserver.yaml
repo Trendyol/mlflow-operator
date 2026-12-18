@@ -1,0 +1,75 @@
+# Production-oriented MLflowServer sample using PostgreSQL + S3 (Secret references only).
+# Create the referenced Secrets before applying:
+#   kubectl create secret generic mlflow-db-credentials --from-literal=username=mlflow --from-literal=password=<strong-password>
+#   kubectl create secret generic mlflow-s3-credentials --from-literal=accessKeyId=<key-id> --from-literal=secretAccessKey=<secret-key>
+apiVersion: mlflow.trendyol.com/v1alpha1
+kind: MLflowServer
+metadata:
+  name: mlflow-production
+spec:
+  replicas: 2
+  image: ghcr.io/mlflow/mlflow:v3.18.2
+  port: 5000
+  workers: 4
+  backendStore:
+    type: postgresql
+    host: postgres.database.svc.cluster.local
+    port: 5432
+    database: mlflow
+    queryParams:
+      sslmode: require
+    credentialsSecretRef:
+      name: mlflow-db-credentials
+      usernameKey: username
+      passwordKey: password
+  artifactStore:
+    type: s3
+    serveArtifacts: true
+    s3:
+      bucket: mlflow-artifacts
+      prefix: prod
+      endpointURL: https://minio.storage.svc.cluster.local:9000
+      region: us-east-1
+      credentialsSecretRef:
+        name: mlflow-s3-credentials
+        accessKeyIdKey: accessKeyId
+        secretAccessKeyKey: secretAccessKey
+  rolloutStrategy:
+    type: RollingUpdate
+    maxUnavailable: 1
+    minReadySeconds: 15
+  service:
+    enabled: true
+    type: ClusterIP
+    port: 5000
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  metrics:
+    enabled: true
+    port: 5000
+    path: /metrics
+  modelServing:
+    enabled: true
+    syncPeriodSeconds: 60
+    envManager: local
+    port: 5001
+    replicas: 1
+    maxModels: 20
+    versionPolicy: latest
+    stages:
+      - Production
+    defaultResources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
